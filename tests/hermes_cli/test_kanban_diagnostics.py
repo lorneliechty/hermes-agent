@@ -773,3 +773,149 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# Controller continuation diagnostics — AutoCoder stranded-mission incidents
+# ---------------------------------------------------------------------------
+
+def _controller_task(conn, title="Controller: continue mission", *, parents=()):
+    return kb.create_task(
+        conn,
+        title=title,
+        assignee="acplanner",
+        created_by="acplanner",
+        parents=parents,
+        idempotency_key=f"test-controller-{title}-{len(tuple(parents))}",
+    )
+
+
+def _action_task(conn, title="Implement role action", *, parents=(), assignee="acbuilder"):
+    return kb.create_task(
+        conn,
+        title=title,
+        assignee=assignee,
+        created_by="acplanner",
+        parents=parents,
+    )
+
+
+def _board_diags(conn):
+    return {
+        tid: [d.to_dict() for d in diags]
+        for tid, diags in kd.compute_board_diagnostics(conn).items()
+    }
+
+
+def test_controller_prelinked_successor_blocked_on_recoverable_action_gets_critical_diagnostic(kanban_home):
+    """Regression fixture t_f1f19202 -> t_dafe625c -> t_f2b0cfbf.
+
+    A controller-created action can block while its already-created successor
+    controller remains dependency-gated behind that blocked action. That board
+    shape must not go silently idle: it needs a critical diagnostic on the
+    blocked action naming the stranded successor controller.
+    """
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn, "Controller: continue after recovery")
+        action = _action_task(conn, "Execute/respecify baseline", parents=[controller])
+        successor = _controller_task(conn, "Controller: continue after baseline action", parents=[action])
+        kb.complete_task(
+            conn,
+            controller,
+            summary="Created action plus successor controller",
+            created_cards=[action, successor],
+        )
+        assert kb.get_task(conn, action).status == "ready"
+        assert kb.claim_task(conn, action) is not None
+        assert kb.block_task(conn, action, kind="needs_input", reason="recoverable routing gap")
+        assert kb.get_task(conn, successor).status == "todo"
+
+        diags = _board_diags(conn)
+        kinds = [d["kind"] for d in diags[action]]
+        assert "blocked_action_stranded_successor" in kinds
+        diag = next(d for d in diags[action] if d["kind"] == "blocked_action_stranded_successor")
+        assert diag["severity"] == "critical"
+        assert diag["data"]["successor_controller_ids"] == [successor]
+    finally:
+        conn.close()
+
+
+def test_terminal_reviewer_needs_patch_without_successor_gets_orphan_diagnostic(kanban_home):
+    """Regression fixture t_7b09753f -> t_5be53f4e.
+
+    A terminal reviewer NEEDS_PATCH verdict with no next task/controller must
+    surface as a critical orphan-continuation diagnostic instead of requiring
+    a human to notice the mission went idle.
+    """
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn, "Controller: continue after baseline action")
+        reviewer = _action_task(
+            conn,
+            "Independent validity/release review",
+            parents=[controller],
+            assignee="acreviewer",
+        )
+        kb.complete_task(conn, controller, summary="Created reviewer", created_cards=[reviewer])
+        kb.complete_task(
+            conn,
+            reviewer,
+            summary="Independent review completed with NEEDS_PATCH",
+            metadata={"verdict": "NEEDS_PATCH", "unblock_next_planning_controller_step": False},
+        )
+
+        diags = _board_diags(conn)
+        orphan = next(d for d in diags[reviewer] if d["kind"] == "terminal_action_missing_successor")
+        assert orphan["severity"] == "critical"
+        assert orphan["data"]["terminal_signal"] == "NEEDS_PATCH"
+        assert orphan["data"]["successor_count"] == 0
+    finally:
+        conn.close()
+
+
+def test_terminal_reviewer_with_patch_child_is_not_flagged_as_duplicate_or_orphan(kanban_home):
+    """Recovered fixture t_5be53f4e -> t_a3d6f3d9 -> successor.
+
+    Once exactly one continuation path exists after a NEEDS_PATCH review, the
+    board diagnostics must stay clean for the reviewer so recovery reruns do
+    not create duplicate patch/controller chains.
+    """
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn)
+        reviewer = _action_task(conn, "Independent validity/release review", parents=[controller], assignee="acreviewer")
+        kb.complete_task(conn, controller, summary="Created reviewer", created_cards=[reviewer])
+        patch = _action_task(conn, "Patch renderer and reject vacuous DOCX/PDF", parents=[reviewer])
+        _controller_task(conn, "Controller: continue after patch", parents=[patch])
+        kb.complete_task(
+            conn,
+            reviewer,
+            summary="Independent release review completed with NEEDS_PATCH",
+            metadata={"verdict": "NEEDS_PATCH", "unblock_next_planning_controller_step": False},
+        )
+
+        diags = _board_diags(conn)
+        reviewer_kinds = [d["kind"] for d in diags.get(reviewer, [])]
+        assert "terminal_action_missing_successor" not in reviewer_kinds
+        assert "duplicate_successor_controllers" not in reviewer_kinds
+    finally:
+        conn.close()
+
+
+def test_duplicate_successor_controllers_for_one_action_get_critical_diagnostic(kanban_home):
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn)
+        action = _action_task(conn, parents=[controller])
+        successor_a = _controller_task(conn, "Controller: continue A", parents=[action])
+        successor_b = _controller_task(conn, "Controller: continue B", parents=[action])
+        kb.complete_task(conn, controller, summary="Created duplicates", created_cards=[action, successor_a, successor_b])
+        kb.complete_task(conn, action, summary="PASS: action done")
+
+        diags = _board_diags(conn)
+        duplicate = next(d for d in diags[action] if d["kind"] == "duplicate_successor_controllers")
+        assert duplicate["severity"] == "critical"
+        assert set(duplicate["data"]["successor_controller_ids"]) == {successor_a, successor_b}
+    finally:
+        conn.close()
