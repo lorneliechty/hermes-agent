@@ -1279,27 +1279,59 @@ def _board_continuation_diagnostics(
                 },
             ))
 
-        if _task_field(task, "status") == "blocked" and controller_children:
-            stranded = [
-                cid for cid in controller_children
-                if _task_field(tasks_by_id.get(cid), "status") == "todo"
-            ]
-            if stranded:
-                block_kind = _task_field(task, "block_kind")
+        if _task_field(task, "status") == "blocked":
+            block_kind = _task_field(task, "block_kind")
+            if controller_children:
+                stranded = [
+                    cid for cid in controller_children
+                    if _task_field(tasks_by_id.get(cid), "status") == "todo"
+                ]
+                if stranded:
+                    add(tid, Diagnostic(
+                        kind="blocked_action_stranded_successor",
+                        severity="critical",
+                        title="Blocked action is holding a successor controller in todo",
+                        detail=(
+                            "A controller successor exists, but its only path is still "
+                            "dependency-gated by this blocked action. A recoverable "
+                            "block needs an explicit recovery controller path; a "
+                            "principal-only block should remain stopped but visible."
+                        ),
+                        actions=[DiagnosticAction(
+                            kind="cli_hint",
+                            label=f"Inspect blocked action and successor: hermes kanban show {tid}",
+                            payload={"command": f"hermes kanban show {tid}"},
+                            suggested=True,
+                        )],
+                        first_seen_at=now,
+                        last_seen_at=now,
+                        data={
+                            "task_id": tid,
+                            "block_kind": block_kind,
+                            "successor_controller_ids": stranded,
+                        },
+                    ))
+            elif (
+                block_kind == "transient"
+                and not child_ids
+                and not _is_controller_task(task)
+                and _controller_ids(tasks_by_id, parents_by_child.get(tid, []))
+            ):
                 add(tid, Diagnostic(
-                    kind="blocked_action_stranded_successor",
+                    kind="blocked_action_missing_successor",
                     severity="critical",
-                    title="Blocked action is holding a successor controller in todo",
+                    title="Recoverably blocked action has no successor controller",
                     detail=(
-                        "A controller successor exists, but its only path is still "
-                        "dependency-gated by this blocked action. A recoverable "
-                        "block needs an explicit recovery controller path; a "
-                        "principal-only block should remain stopped but visible."
+                        "A controller-created action blocked with recoverable "
+                        "autonomous authority, but no child task or controller "
+                        "continuation exists to consume or recover it. Create "
+                        "exactly one recovery/successor controller path; "
+                        "principal-only blocks remain stopped."
                     ),
                     actions=[DiagnosticAction(
                         kind="cli_hint",
-                        label=f"Inspect blocked action and successor: hermes kanban show {tid}",
-                        payload={"command": f"hermes kanban show {tid}"},
+                        label=f"Create/link one recovery controller for {tid}",
+                        payload={"command": f"hermes kanban create --parents {tid} ..."},
                         suggested=True,
                     )],
                     first_seen_at=now,
@@ -1307,7 +1339,7 @@ def _board_continuation_diagnostics(
                     data={
                         "task_id": tid,
                         "block_kind": block_kind,
-                        "successor_controller_ids": stranded,
+                        "successor_count": len(child_ids),
                     },
                 ))
 

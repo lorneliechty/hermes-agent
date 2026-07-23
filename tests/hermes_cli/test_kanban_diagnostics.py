@@ -841,6 +841,46 @@ def test_controller_prelinked_successor_blocked_on_recoverable_action_gets_criti
         conn.close()
 
 
+def test_blocked_controller_created_action_without_successor_gets_recovery_diagnostic(kanban_home):
+    """A recoverably blocked controller-created action with no successor must not idle silently."""
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn, "Controller: continue after setup")
+        action = _action_task(conn, "Execute flaky recoverable action", parents=[controller])
+        kb.complete_task(conn, controller, summary="Created action without successor", created_cards=[action])
+        assert kb.claim_task(conn, action) is not None
+        assert kb.block_task(conn, action, kind="transient", reason="recoverable provider blip")
+
+        diags = _board_diags(conn)
+        missing = next(d for d in diags[action] if d["kind"] == "blocked_action_missing_successor")
+        assert missing["severity"] == "critical"
+        assert missing["data"]["block_kind"] == "transient"
+        assert missing["data"]["successor_count"] == 0
+        root = next(d for d in diags[controller] if d["kind"] == "stranded_mission_root")
+        assert root["data"]["stranded_descendant_ids"] == [action]
+    finally:
+        conn.close()
+
+
+def test_principal_blocked_controller_created_action_without_successor_remains_stopped(kanban_home):
+    """Human-only blocks without a successor should remain stopped, not auto-recovery diagnosed."""
+    conn = kb.connect()
+    try:
+        controller = _controller_task(conn, "Controller: continue after principal decision")
+        action = _action_task(conn, "Wait for principal decision", parents=[controller])
+        kb.complete_task(conn, controller, summary="Created principal-gated action", created_cards=[action])
+        assert kb.claim_task(conn, action) is not None
+        assert kb.block_task(conn, action, kind="needs_input", reason="principal must choose")
+
+        diags = _board_diags(conn)
+        action_kinds = [d["kind"] for d in diags.get(action, [])]
+        root_kinds = [d["kind"] for d in diags.get(controller, [])]
+        assert "blocked_action_missing_successor" not in action_kinds
+        assert "stranded_mission_root" not in root_kinds
+    finally:
+        conn.close()
+
+
 def test_terminal_reviewer_needs_patch_without_successor_gets_orphan_diagnostic(kanban_home):
     """Regression fixture t_7b09753f -> t_5be53f4e.
 
