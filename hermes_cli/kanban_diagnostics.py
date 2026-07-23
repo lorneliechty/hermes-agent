@@ -1025,6 +1025,10 @@ DIAGNOSTIC_KINDS = (
     "stuck_in_blocked",
     "block_unblock_cycling",
     "stranded_in_ready",
+    "blocked_action_stranded_successor",
+    "terminal_action_missing_successor",
+    "duplicate_successor_controllers",
+    "stranded_mission_root",
 )
 
 
@@ -1130,4 +1134,365 @@ def compute_task_diagnostics(
             -(d.last_seen_at or 0),
         )
     )
+    return out
+
+
+def _parse_jsonish(value: Any) -> dict:
+    if isinstance(value, dict):
+        return value
+    if not value or not isinstance(value, str):
+        return {}
+    try:
+        parsed = json.loads(value)
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _is_controller_task(task: Any) -> bool:
+    title = str(_task_field(task, "title", "") or "").strip().lower()
+    assignee = str(_task_field(task, "assignee", "") or "").strip().lower()
+    if title.startswith("controller:"):
+        return True
+    return "controller" in title and assignee.endswith("planner")
+
+
+def _latest_run(runs: list[Any]) -> Optional[Any]:
+    if not runs:
+        return None
+    return max(runs, key=lambda r: int(_task_field(r, "id", 0) or 0))
+
+
+def _terminal_signal(task: Any, runs: list[Any]) -> Optional[str]:
+    if _task_field(task, "status") != "done":
+        return None
+    run = _latest_run(runs)
+    metadata = _parse_jsonish(_task_field(run, "metadata") if run is not None else None)
+    verdict = str(metadata.get("verdict") or "").strip()
+    if verdict:
+        return verdict.upper()
+    summary = str(
+        _task_field(run, "summary", "")
+        or _task_field(task, "result", "")
+        or ""
+    ).lower()
+    if "needs_patch" in summary or "needs patch" in summary:
+        return "NEEDS_PATCH"
+    if "result-summary-pending" in summary or "result summary pending" in summary:
+        return "result-summary-pending"
+    if "no-verdict" in summary or "no verdict" in summary or "provider-refusal" in summary:
+        return "no-verdict"
+    if "pass" in summary:
+        return "PASS"
+    return "done"
+
+
+def _controller_ids(tasks_by_id: dict[str, Any], ids: Iterable[str]) -> list[str]:
+    return [tid for tid in ids if _is_controller_task(tasks_by_id.get(tid))]
+
+
+def _has_runnable_descendant(
+    root_id: str,
+    children_by_parent: dict[str, list[str]],
+    tasks_by_id: dict[str, Any],
+) -> bool:
+    stack = list(children_by_parent.get(root_id, []))
+    seen: set[str] = set()
+    while stack:
+        tid = stack.pop()
+        if tid in seen:
+            continue
+        seen.add(tid)
+        status = _task_field(tasks_by_id.get(tid), "status")
+        if status in {"ready", "running", "review", "triage"}:
+            return True
+        stack.extend(children_by_parent.get(tid, []))
+    return False
+
+
+def _descendant_ids(root_id: str, children_by_parent: dict[str, list[str]]) -> list[str]:
+    out: list[str] = []
+    stack = list(children_by_parent.get(root_id, []))
+    seen: set[str] = set()
+    while stack:
+        tid = stack.pop()
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append(tid)
+        stack.extend(children_by_parent.get(tid, []))
+    return out
+
+
+def _board_continuation_diagnostics(
+    *,
+    tasks: list[Any],
+    children_by_parent: dict[str, list[str]],
+    parents_by_child: dict[str, list[str]],
+    runs_by_task: dict[str, list[Any]],
+    now: int,
+) -> dict[str, list[Diagnostic]]:
+    """Board-wide controller-continuation invariants.
+
+    These checks need links and sibling state, so they live beside the
+    per-task rules rather than inside ``_RULES``. They are read-only distress
+    signals: the durable controller/worker lanes retain sole authority for
+    creating next tasks, but an idle board now gets an explicit critical
+    diagnostic instead of silently waiting forever.
+    """
+    tasks_by_id = {str(_task_field(t, "id")): t for t in tasks}
+    out: dict[str, list[Diagnostic]] = {}
+
+    def add(tid: str, diag: Diagnostic) -> None:
+        out.setdefault(tid, []).append(diag)
+
+    for task in tasks:
+        tid = str(_task_field(task, "id") or "")
+        if not tid:
+            continue
+        child_ids = children_by_parent.get(tid, [])
+        controller_children = _controller_ids(tasks_by_id, child_ids)
+
+        if len(controller_children) > 1:
+            add(tid, Diagnostic(
+                kind="duplicate_successor_controllers",
+                severity="critical",
+                title="Multiple successor controllers for one action",
+                detail=(
+                    "This task has more than one direct child that looks like a "
+                    "controller continuation. Exactly one controller path should "
+                    "consume a terminal role result; duplicates risk split-brain "
+                    "dispatch or double recovery."
+                ),
+                actions=[DiagnosticAction(
+                    kind="cli_hint",
+                    label=f"Inspect links: hermes kanban show {tid}",
+                    payload={"command": f"hermes kanban show {tid}"},
+                    suggested=True,
+                )],
+                first_seen_at=now,
+                last_seen_at=now,
+                data={
+                    "task_id": tid,
+                    "successor_controller_ids": controller_children,
+                    "successor_count": len(controller_children),
+                },
+            ))
+
+        if _task_field(task, "status") == "blocked":
+            block_kind = _task_field(task, "block_kind")
+            if controller_children:
+                stranded = [
+                    cid for cid in controller_children
+                    if _task_field(tasks_by_id.get(cid), "status") == "todo"
+                ]
+                if stranded:
+                    add(tid, Diagnostic(
+                        kind="blocked_action_stranded_successor",
+                        severity="critical",
+                        title="Blocked action is holding a successor controller in todo",
+                        detail=(
+                            "A controller successor exists, but its only path is still "
+                            "dependency-gated by this blocked action. A recoverable "
+                            "block needs an explicit recovery controller path; a "
+                            "principal-only block should remain stopped but visible."
+                        ),
+                        actions=[DiagnosticAction(
+                            kind="cli_hint",
+                            label=f"Inspect blocked action and successor: hermes kanban show {tid}",
+                            payload={"command": f"hermes kanban show {tid}"},
+                            suggested=True,
+                        )],
+                        first_seen_at=now,
+                        last_seen_at=now,
+                        data={
+                            "task_id": tid,
+                            "block_kind": block_kind,
+                            "successor_controller_ids": stranded,
+                        },
+                    ))
+            elif (
+                block_kind == "transient"
+                and not child_ids
+                and not _is_controller_task(task)
+                and _controller_ids(tasks_by_id, parents_by_child.get(tid, []))
+            ):
+                add(tid, Diagnostic(
+                    kind="blocked_action_missing_successor",
+                    severity="critical",
+                    title="Recoverably blocked action has no successor controller",
+                    detail=(
+                        "A controller-created action blocked with recoverable "
+                        "autonomous authority, but no child task or controller "
+                        "continuation exists to consume or recover it. Create "
+                        "exactly one recovery/successor controller path; "
+                        "principal-only blocks remain stopped."
+                    ),
+                    actions=[DiagnosticAction(
+                        kind="cli_hint",
+                        label=f"Create/link one recovery controller for {tid}",
+                        payload={"command": f"hermes kanban create --parents {tid} ..."},
+                        suggested=True,
+                    )],
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    data={
+                        "task_id": tid,
+                        "block_kind": block_kind,
+                        "successor_count": len(child_ids),
+                    },
+                ))
+
+        signal = _terminal_signal(task, runs_by_task.get(tid, []))
+        if signal and not _is_controller_task(task):
+            created_by = _task_field(task, "created_by")
+            if (signal != "done" or created_by) and not child_ids:
+                add(tid, Diagnostic(
+                    kind="terminal_action_missing_successor",
+                    severity="critical",
+                    title=f"Terminal action result {signal} has no successor",
+                    detail=(
+                        "This role/action task is terminal, but no child task or "
+                        "controller continuation exists to consume the result. "
+                        "PASS, NEEDS_PATCH, no-verdict, result-summary-pending, "
+                        "and normal done must each be consumed exactly once."
+                    ),
+                    actions=[DiagnosticAction(
+                        kind="cli_hint",
+                        label=f"Create/link one continuation controller for {tid}",
+                        payload={"command": f"hermes kanban create --parents {tid} ..."},
+                        suggested=True,
+                    )],
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    data={
+                        "task_id": tid,
+                        "terminal_signal": signal,
+                        "successor_count": len(child_ids),
+                    },
+                ))
+
+    diagnostic_targets = set(out)
+    for task in tasks:
+        tid = str(_task_field(task, "id") or "")
+        if not tid:
+            continue
+        if parents_by_child.get(tid) and not _is_controller_task(task):
+            continue
+        descendants = _descendant_ids(tid, children_by_parent)
+        if not descendants or not (diagnostic_targets & set(descendants)):
+            continue
+        if _has_runnable_descendant(tid, children_by_parent, tasks_by_id):
+            continue
+        add(tid, Diagnostic(
+            kind="stranded_mission_root",
+            severity="critical",
+            title="Mission root has no runnable descendants",
+            detail=(
+                "This root/controller subtree has no ready or running work, but "
+                "one of its descendants has a terminal or blocked result that "
+                "still requires controller consumption."
+            ),
+            actions=[DiagnosticAction(
+                kind="cli_hint",
+                label=f"Inspect mission subtree: hermes kanban show {tid}",
+                payload={"command": f"hermes kanban show {tid}"},
+                suggested=True,
+            )],
+            first_seen_at=now,
+            last_seen_at=now,
+            data={
+                "root_task_id": tid,
+                "stranded_descendant_ids": [d for d in descendants if d in diagnostic_targets],
+            },
+        ))
+
+    return out
+
+
+def compute_board_diagnostics(
+    conn,
+    *,
+    task_ids: Optional[list[str]] = None,
+    now: Optional[int] = None,
+    config: Optional[dict] = None,
+) -> dict[str, list[Diagnostic]]:
+    """Compute task-local plus board-wide diagnostics for a board.
+
+    ``compute_task_diagnostics`` remains the single-card API. This board API
+    adds link-aware controller-continuation invariants: missing successors,
+    blocked actions stranding a successor controller, duplicate controllers,
+    and stranded mission-root rollups.
+    """
+    now_ts = int(now if now is not None else time.time())
+    requested_ids = set(task_ids) if task_ids is not None else None
+    if requested_ids is not None and not requested_ids:
+        return {}
+    # Board-wide continuation diagnostics need neighboring tasks/links even
+    # when the caller asks for one card (dashboard drawer / CLI --task). Pull
+    # the active board context, then filter the returned diagnostics below.
+    rows = list(conn.execute(
+        "SELECT * FROM tasks WHERE status != 'archived'",
+    ).fetchall())
+    if not rows:
+        return {}
+
+    row_ids = [str(_task_field(r, "id")) for r in rows]
+    placeholders = ",".join(["?"] * len(row_ids))
+    events_by_task: dict[str, list[Any]] = {tid: [] for tid in row_ids}
+    for ev in conn.execute(
+        f"SELECT * FROM task_events WHERE task_id IN ({placeholders}) ORDER BY id",
+        tuple(row_ids),
+    ).fetchall():
+        events_by_task.setdefault(ev["task_id"], []).append(ev)
+    runs_by_task: dict[str, list[Any]] = {tid: [] for tid in row_ids}
+    for run in conn.execute(
+        f"SELECT * FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id",
+        tuple(row_ids),
+    ).fetchall():
+        runs_by_task.setdefault(run["task_id"], []).append(run)
+
+    link_rows = conn.execute(
+        "SELECT parent_id, child_id FROM task_links"
+    ).fetchall()
+    children_by_parent: dict[str, list[str]] = {}
+    parents_by_child: dict[str, list[str]] = {}
+    for link in link_rows:
+        parent = str(link["parent_id"])
+        child = str(link["child_id"])
+        children_by_parent.setdefault(parent, []).append(child)
+        parents_by_child.setdefault(child, []).append(parent)
+    for children in children_by_parent.values():
+        children.sort()
+
+    out: dict[str, list[Diagnostic]] = {}
+    for row in rows:
+        tid = str(_task_field(row, "id"))
+        local = compute_task_diagnostics(
+            row,
+            events_by_task.get(tid, []),
+            runs_by_task.get(tid, []),
+            now=now_ts,
+            config=config,
+        )
+        if local:
+            out[tid] = local
+
+    board = _board_continuation_diagnostics(
+        tasks=rows,
+        children_by_parent=children_by_parent,
+        parents_by_child=parents_by_child,
+        runs_by_task=runs_by_task,
+        now=now_ts,
+    )
+    for tid, diags in board.items():
+        out.setdefault(tid, []).extend(diags)
+
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    for tid in list(out.keys()):
+        out[tid].sort(
+            key=lambda d: (-severity_idx.get(d.severity, -1), -(d.last_seen_at or 0))
+        )
+    if requested_ids is not None:
+        out = {tid: diags for tid, diags in out.items() if tid in requested_ids}
     return out

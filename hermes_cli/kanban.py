@@ -1681,14 +1681,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             if task is None:
                 print(f"no such task: {args.task}", file=sys.stderr)
                 return 1
-            diags_by_task = {
-                args.task: kd.compute_task_diagnostics(
-                    task,
-                    kb.list_events(conn, args.task),
-                    kb.list_runs(conn, args.task),
-                    config=diag_config,
-                )
-            }
+            diags_by_task = kd.compute_board_diagnostics(
+                conn,
+                task_ids=[args.task],
+                config=diag_config,
+            )
         else:
             # Fleet mode: pull all non-archived tasks + their events/runs.
             rows = list(conn.execute(
@@ -1698,30 +1695,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             if not ids:
                 diags_by_task = {}
             else:
-                placeholders = ",".join(["?"] * len(ids))
-                ev_by = {i: [] for i in ids}
-                for row in conn.execute(
-                    f"SELECT * FROM task_events WHERE task_id IN ({placeholders}) ORDER BY id",
-                    tuple(ids),
-                ):
-                    ev_by.setdefault(row["task_id"], []).append(row)
-                run_by = {i: [] for i in ids}
-                for row in conn.execute(
-                    f"SELECT * FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id",
-                    tuple(ids),
-                ):
-                    run_by.setdefault(row["task_id"], []).append(row)
-                diags_by_task = {}
-                for r in rows:
-                    tid = r["id"]
-                    dl = kd.compute_task_diagnostics(
-                        r,
-                        ev_by.get(tid, []),
-                        run_by.get(tid, []),
-                        config=diag_config,
-                    )
-                    if dl:
-                        diags_by_task[tid] = dl
+                diags_by_task = kd.compute_board_diagnostics(
+                    conn,
+                    task_ids=ids,
+                    config=diag_config,
+                )
 
         # Severity filter.
         sev = getattr(args, "severity", None)
