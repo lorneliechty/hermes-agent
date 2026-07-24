@@ -324,6 +324,24 @@ Three reasons:
 
 The auto-injected kanban guidance teaches the model which tool to call when and in what order.
 
+### Unattended worker approvals
+
+Dispatcher workers are headless. By default, any recoverable action that would normally ask a user—dangerous shell patterns, Tirith warnings, plugin approval escalations, compound commands containing a flagged operation, or `execute_code`—is denied consistently.
+
+For a trusted CIH AutoCoder lane, opt in only the dedicated assignee profile:
+
+```yaml
+# ~/.hermes/profiles/cih-autocoder/config.yaml
+approvals:
+  kanban_mode: trusted_approve
+  deny:
+    - "git push --force*"
+```
+
+Then assign tasks to `cih-autocoder`. The dispatcher reads that profile's config and marks only its spawned child with the resolved policy. It does not enable `--yolo`, mutate the gateway environment, or affect interactive CLI/gateway sessions and other profiles.
+
+`trusted_approve` preauthorizes only recoverable approvals. Built-in hardline/irreversible blocks (including when hidden inside compound commands), the sudo-stdin guard, plugin `block` decisions, and that profile's `approvals.deny` patterns remain enforced. The only accepted values are `deny` and `trusted_approve`; missing or invalid values fail closed to `deny`.
+
 ### Recommended handoff evidence
 
 `kanban_complete(summary=..., metadata={...})` is intentionally flexible:

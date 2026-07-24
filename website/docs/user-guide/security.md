@@ -33,6 +33,7 @@ approvals:
   mode: manual                    # manual | smart | off
   timeout: 60                     # seconds to wait for user response (default: 60)
   cron_mode: deny                 # deny | approve — what cron jobs do when they hit a dangerous command
+  kanban_mode: deny               # deny | trusted_approve — unattended Kanban workers only
   mcp_reload_confirm: true        # /reload-mcp asks before invalidating the MCP tool cache
   destructive_slash_confirm: true # /clear, /new, /reset, /undo prompt before discarding state
 ```
@@ -44,6 +45,7 @@ The full set of keys:
 | `mode` | `manual` | Approval policy for dangerous shell commands — see the table below. |
 | `timeout` | `60` | Seconds Hermes waits for an approval reply before timing out. |
 | `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command (the agent must find another path); `approve` auto-approves everything in cron context. |
+| `kanban_mode` | `deny` | Profile-scoped policy for dispatcher-spawned [Kanban workers](./features/kanban.md). `deny` blocks recoverable approvals headlessly. The explicit `trusted_approve` value preauthorizes them for a dedicated trusted worker profile, without enabling global yolo or bypassing hardline, sudo-stdin, plugin hard blocks, or `approvals.deny`. |
 | `mcp_reload_confirm` | `true` | When true, `/reload-mcp` asks before rebuilding the MCP tool set. Rebuilding invalidates the provider prompt cache (tool schemas live in the system prompt), so the next message re-sends full input tokens. Users who click **Always Approve** flip this key to `false`. |
 | `destructive_slash_confirm` | `true` | When true, destructive session slash commands (`/clear`, `/new`, `/reset`, `/undo`) prompt before discarding conversation state. Three-option dialog (Approve Once / Always Approve / Cancel) routed through native yes/no buttons on Telegram, Discord, and Slack; text fallback elsewhere. Users who click **Always Approve** flip this key to `false`. TUI uses its own modal overlay (set `HERMES_TUI_NO_CONFIRM=1` to opt out there). |
 
@@ -52,6 +54,20 @@ The full set of keys:
 | **manual** (default) | Always prompt the user for approval on dangerous commands |
 | **smart** | Use an auxiliary LLM to assess risk. Low-risk commands (e.g., `python -c "print('hello')"`) are auto-approved. Genuinely dangerous commands are auto-denied. Uncertain cases escalate to a manual prompt. |
 | **off** | Disable all approval checks — equivalent to running with `--yolo`. All commands execute without prompts. |
+
+### Unattended Kanban workers
+
+Kanban workers have no human approval surface, so their default is fail-closed and consistent across dangerous shell patterns, Tirith findings, plugin approval escalations, compound commands, and `execute_code`. To opt in a trusted CI/AutoCoder lane, set this only in that assignee profile's `config.yaml`:
+
+```yaml
+# ~/.hermes/profiles/cih-autocoder/config.yaml
+approvals:
+  kanban_mode: trusted_approve
+  deny:
+    - "git push --force*"
+```
+
+The dispatcher resolves the assignee profile before spawning the worker. It pins the policy into the child only and strips inherited `HERMES_YOLO_MODE` and cron-session markers. `trusted_approve` covers only approvals that a human could normally approve and recover from; hardline/irreversible commands, the sudo-stdin guard, plugin `block` decisions, and profile `approvals.deny` rules still block. Unknown values—including plain `approve`—fail closed as `deny`.
 
 :::warning
 Setting `approvals.mode: off` disables all safety prompts. Use only in trusted environments (CI/CD, containers, etc.).

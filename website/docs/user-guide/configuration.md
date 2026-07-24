@@ -1879,7 +1879,9 @@ Control how Hermes handles potentially dangerous commands:
 
 ```yaml
 approvals:
-  mode: manual   # manual | smart | off
+  mode: manual          # manual | smart | off
+  cron_mode: deny       # deny | approve
+  kanban_mode: deny     # deny | trusted_approve
 ```
 
 | Mode | Behavior |
@@ -1889,6 +1891,8 @@ approvals:
 | `off` | Skip all approval checks. Equivalent to `HERMES_YOLO_MODE=true`. **Use with caution.** |
 
 Smart mode is particularly useful for reducing approval fatigue — it lets the agent work more autonomously on safe operations while still catching genuinely destructive commands.
+
+`kanban_mode` applies only to dispatcher-spawned workers and is resolved from the assignee profile. Its safe default, `deny`, blocks all recoverable approval requests because no human is attached. `trusted_approve` is an explicit opt-in for a dedicated trusted CI/AutoCoder profile; it does not set yolo and cannot bypass hardline/irreversible blocks, sudo-stdin protection, plugin hard blocks, or `approvals.deny`. Compound commands use the same policy for the entire command. See [Kanban unattended approvals](/user-guide/features/kanban#unattended-worker-approvals).
 
 :::warning
 Setting `approvals.mode: off` disables all safety checks for terminal commands. Only use this in trusted, sandboxed environments.

@@ -7,6 +7,12 @@ import pytest
 import tools.approval as approval
 
 
+def test_default_config_fails_closed_for_unattended_kanban():
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["approvals"]["kanban_mode"] == "deny"
+
+
 @pytest.fixture(autouse=True)
 def _worker_context(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_WORKER", "1")
