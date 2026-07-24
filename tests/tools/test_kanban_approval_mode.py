@@ -1,6 +1,8 @@
 """Profile-scoped unattended approval policy for headless Kanban workers."""
 
 from contextlib import contextmanager
+import json
+import os
 from unittest.mock import patch
 
 import pytest
@@ -218,3 +220,28 @@ def test_trusted_approve_blocks_dynamic_execute_code_without_executing_it(code):
 
     assert result["approved"] is False
     assert "arbitrary" in result["message"].lower()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
+def test_trusted_authority_is_not_inherited_by_forked_descendant():
+    read_fd, write_fd = os.pipe()
+    with _trusted_authority():
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            try:
+                result = _combined("echo preparing && rm -rf /tmp/hermes-build")
+                os.write(write_fd, json.dumps(result).encode("utf-8"))
+            finally:
+                os.close(write_fd)
+            os._exit(0)
+
+        os.close(write_fd)
+        payload = os.read(read_fd, 65536)
+        os.close(read_fd)
+        _, status = os.waitpid(pid, 0)
+
+    assert os.waitstatus_to_exitcode(status) == 0
+    result = json.loads(payload)
+    assert result["approved"] is False
+    assert result.get("kanban_preapproved") is not True

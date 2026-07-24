@@ -31,6 +31,7 @@ class KanbanApprovalAuthority:
     profile: str
     hermes_home: str
     mode: str
+    consumer_pid: int
 
 
 _current_authority: contextvars.ContextVar[Optional[KanbanApprovalAuthority]] = (
@@ -57,6 +58,7 @@ def set_current_authority(
         profile=str(profile),
         hermes_home=_canonical_home(str(hermes_home)),
         mode=normalized_mode,
+        consumer_pid=os.getpid(),
     )
     return _current_authority.set(authority)
 
@@ -69,6 +71,8 @@ def get_current_authority() -> Optional[KanbanApprovalAuthority]:
     """Return the claim only while the exact dispatched identity is still active."""
     authority = _current_authority.get()
     if authority is None:
+        return None
+    if os.getpid() != authority.consumer_pid:
         return None
     if os.environ.get("HERMES_KANBAN_TASK", "") != authority.task_id:
         return None
