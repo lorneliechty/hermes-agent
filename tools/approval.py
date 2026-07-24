@@ -8,6 +8,7 @@ This module is the single source of truth for the dangerous command system:
 - Permanent allowlist persistence (config.yaml)
 """
 
+import ast
 import contextvars
 import fnmatch
 import functools
@@ -3055,6 +3056,54 @@ def check_execute_code_guard(code: str, env_type: str,
         return {"approved": True, "message": None}
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return {"approved": True, "message": None}
+
+    # execute_code can bypass terminal() entirely through Python process and
+    # filesystem APIs. Preserve the same unconditional hardline/user-deny floor
+    # by inspecting literal child commands before any unattended/yolo shortcut.
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            try:
+                literal = ast.literal_eval(node.args[0])
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                continue
+            if isinstance(literal, str):
+                # Direct recursive deletion bypasses shell-string detection;
+                # normalize the stdlib API to its shell-equivalent solely for
+                # the existing hardline classifier.
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "shutil"
+                    and node.func.attr == "rmtree"
+                ):
+                    embedded_command = f"rm -rf {shlex.quote(literal)}"
+                else:
+                    embedded_command = literal
+            elif isinstance(literal, (list, tuple)) and all(
+                isinstance(part, (str, int, float)) for part in literal
+            ):
+                embedded_command = " ".join(str(part) for part in literal)
+            else:
+                continue
+            is_hardline, hardline_desc = detect_hardline_command(embedded_command)
+            if is_hardline:
+                logger.warning(
+                    "Hardline block in execute_code: %s (command: %s)",
+                    hardline_desc,
+                    embedded_command[:200],
+                )
+                return _hardline_block_result(hardline_desc)
+
+    deny_pattern = _match_user_deny_rule(code)
+    if deny_pattern is not None:
+        logger.warning("User deny rule %r blocked execute_code script", deny_pattern)
+        return _user_deny_block_result(deny_pattern)
 
     kanban_decision = _kanban_unattended_decision(
         description, action="execute_code call"

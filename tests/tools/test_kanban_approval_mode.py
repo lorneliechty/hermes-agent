@@ -97,3 +97,38 @@ def test_trusted_approve_never_bypasses_profile_deny_rules(monkeypatch):
 
     assert result["approved"] is False
     assert result.get("user_deny") is True
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os; os.system('shutdown -h now')",
+        "import subprocess; subprocess.run(['rm', '-rf', '/'])",
+        "import shutil; shutil.rmtree('/')",
+    ],
+)
+def test_trusted_approve_execute_code_never_bypasses_hardline_floor(
+    monkeypatch, code
+):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+
+    result = approval.check_execute_code_guard(code, "local")
+
+    assert result["approved"] is False
+    assert result.get("hardline") is True
+
+
+def test_trusted_approve_execute_code_never_bypasses_profile_deny_rules(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+    monkeypatch.setattr(
+        approval,
+        "_match_user_deny_rule",
+        lambda script: "secret-sync*" if "secret_sync" in script else None,
+    )
+
+    result = approval.check_execute_code_guard(
+        "from ops import secret_sync; secret_sync()", "local"
+    )
+
+    assert result["approved"] is False
+    assert result.get("user_deny") is True
