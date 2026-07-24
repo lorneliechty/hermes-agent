@@ -3130,6 +3130,25 @@ def check_execute_code_guard(code: str, env_type: str,
         logger.warning("User deny rule %r blocked execute_code script", deny_pattern)
         return _user_deny_block_result(deny_pattern)
 
+    # Arbitrary Python cannot be proven to preserve the hardline floor by AST
+    # inspection: dynamic strings, aliases, getattr, imports, and direct
+    # filesystem APIs are intentionally part of the language. Local unattended
+    # Kanban workers must use mediated tools whose concrete operation reaches
+    # the normal approval guards. Isolated backends returned above remain
+    # available when arbitrary code execution is explicitly sandboxed.
+    if _is_kanban_worker():
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: unattended Kanban workers cannot run arbitrary local "
+                "Python through execute_code. Use mediated tools such as terminal, "
+                "or run code in an isolated backend without host access."
+            ),
+            "description": description,
+            "outcome": "blocked",
+            "user_consent": False,
+        }
+
     kanban_decision = _kanban_unattended_decision(
         description, action="execute_code call"
     )

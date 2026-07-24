@@ -537,6 +537,7 @@ try:
     consume_inherited_authority()
 except Exception:
     os.environ.pop("HERMES_KANBAN_AUTHORITY_FD", None)
+    os.environ.pop("HERMES_KANBAN_ORIGIN_FD", None)
 
 # Load .env from ~/.hermes/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.

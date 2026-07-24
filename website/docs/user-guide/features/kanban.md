@@ -338,9 +338,9 @@ approvals:
     - "git push --force*"
 ```
 
-Then assign tasks to `cih-autocoder`. The dispatcher reads that profile's config and transfers the exact task/profile/home claim and resolved policy to only its immediate child over a one-shot inherited capability. The child consumes it during startup, and nested subprocesses strip the capability locator and legacy worker/policy markers. Plain environment markers cannot grant this authority. The dispatcher does not enable `--yolo`, mutate the gateway environment, or affect interactive CLI/gateway sessions and other profiles.
+Then assign tasks to `cih-autocoder`. The dispatcher reads that profile's config and transfers the exact task/profile/home/mode claim to only its immediate child, together with a duplicate of the kernel-held board dispatcher lease. Worker startup accepts the bounded one-shot claim only while that lease authenticates its dispatcher origin; matching environment/PID fields and a self-authored JSON pipe are insufficient. Startup consumes and closes both descriptors, and nested subprocesses strip both locators plus legacy worker/policy markers. On Windows or when the origin lease cannot be authenticated, approval stays fail-closed. The dispatcher does not enable `--yolo`, mutate the gateway environment, or affect interactive CLI/gateway sessions or other profiles.
 
-`trusted_approve` preauthorizes only recoverable approvals. Built-in hardline/irreversible blocks (including when hidden inside compound commands), the sudo-stdin guard, plugin `block` decisions, and that profile's `approvals.deny` patterns remain enforced. The only accepted values are `deny` and `trusted_approve`; missing or invalid values fail closed to `deny`.
+`trusted_approve` preauthorizes only recoverable approvals. Built-in hardline/irreversible blocks (including when hidden inside compound commands), the sudo-stdin guard, plugin `block` decisions, and that profile's `approvals.deny` patterns remain enforced. Arbitrary local `execute_code` remains blocked because dynamic Python cannot be soundly pre-screened; workers must use mediated tools or an isolated backend without host access. The only accepted values are `deny` and `trusted_approve`; missing or invalid values fail closed to `deny`.
 
 ### Recommended handoff evidence
 

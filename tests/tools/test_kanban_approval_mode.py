@@ -83,13 +83,15 @@ def test_default_and_explicit_deny_block_all_recoverable_approval_paths(
     assert "kanban" in code["message"].lower()
 
 
-def test_trusted_approve_preapproves_recoverable_compound_and_tool_paths(monkeypatch):
+def test_trusted_approve_preapproves_mediated_but_not_arbitrary_code_paths(monkeypatch):
     with _trusted_authority():
         assert _combined("echo preparing && rm -rf /tmp/hermes-build")["approved"] is True
         assert approval.request_tool_approval(
             "write_file", "plugin requires confirmation", rule_key="test"
         )["approved"] is True
-        assert approval.check_execute_code_guard("print('hello')", "local")["approved"] is True
+        result = approval.check_execute_code_guard("print('hello')", "local")
+        assert result["approved"] is False
+        assert "arbitrary" in result["message"].lower()
 
 
 def test_plain_environment_markers_cannot_forge_trusted_authority(monkeypatch):
@@ -199,3 +201,20 @@ def test_trusted_approve_execute_code_never_bypasses_profile_deny_rules(monkeypa
 
     assert result["approved"] is False
     assert result.get("user_deny") is True
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os; cmd = 'shutdown ' + '-h now'; os.system(cmd)",
+        "import subprocess; argv = ['rm', '-rf']; argv.append('/'); subprocess.run(argv)",
+        "import shutil; remove = shutil.rmtree; remove('/')",
+        "import os; getattr(os, 'system')('shutdown ' + '-h now')",
+    ],
+)
+def test_trusted_approve_blocks_dynamic_execute_code_without_executing_it(code):
+    with _trusted_authority():
+        result = approval.check_execute_code_guard(code, "local")
+
+    assert result["approved"] is False
+    assert "arbitrary" in result["message"].lower()

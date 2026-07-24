@@ -1473,23 +1473,32 @@ def _dispatch_tick_lock(db_path: Path):
         # Degrade to a no-op so a probe failure never blocks dispatch.
         acquired = True
         handle = None
+    origin_token = None
+    if acquired and handle is not None and not _IS_WINDOWS:
+        from hermes_cli.kanban_approval_authority import _set_dispatcher_origin
+
+        origin_token = _set_dispatcher_origin(handle.fileno(), str(lock_path))
     try:
         yield acquired
     finally:
+        if origin_token is not None:
+            from hermes_cli.kanban_approval_authority import _reset_dispatcher_origin
+
+            _reset_dispatcher_origin(origin_token)
         if handle is not None:
             try:
-                if acquired:
-                    if _IS_WINDOWS:
-                        import msvcrt
+                if acquired and _IS_WINDOWS:
+                    import msvcrt
 
-                        handle.seek(0)
-                        locking = getattr(msvcrt, "locking")
-                        unlock_mode = getattr(msvcrt, "LK_UNLCK")
-                        locking(handle.fileno(), unlock_mode, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    handle.seek(0)
+                    locking = getattr(msvcrt, "locking")
+                    unlock_mode = getattr(msvcrt, "LK_UNLCK")
+                    locking(handle.fileno(), unlock_mode, 1)
+                # POSIX flock locks belong to the open-file description. Do not
+                # explicitly unlock here: a just-spawned child may still hold a
+                # duplicated lease descriptor and must be able to authenticate
+                # it during immediate startup. Closing the final duplicate
+                # releases the lock automatically.
             except (OSError, AttributeError):
                 pass
             finally:
@@ -7740,6 +7749,7 @@ def _default_spawn(
     # one-shot descriptor is created below for this exact child instead.
     env.pop("HERMES_KANBAN_APPROVAL_MODE", None)
     env.pop("HERMES_KANBAN_AUTHORITY_FD", None)
+    env.pop("HERMES_KANBAN_ORIGIN_FD", None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -7872,16 +7882,25 @@ def _default_spawn(
     # Use 'a' so a re-run on unblock appends rather than overwrites.
     log_f = open(log_path, "ab")
     authority_fd: Optional[int] = None
+    origin_fd: Optional[int] = None
     if not _IS_WINDOWS and env.get("HERMES_HOME"):
         from hermes_cli.kanban_approval_authority import create_authority_pipe
 
-        authority_fd = create_authority_pipe(
-            task_id=task.id,
-            profile=profile_arg,
-            hermes_home=env["HERMES_HOME"],
-            mode=approval_mode,
-        )
-        env["HERMES_KANBAN_AUTHORITY_FD"] = str(authority_fd)
+        try:
+            authority_fd, origin_fd = create_authority_pipe(
+                task_id=task.id,
+                profile=profile_arg,
+                hermes_home=env["HERMES_HOME"],
+                mode=approval_mode,
+                kanban_db=env["HERMES_KANBAN_DB"],
+            )
+        except PermissionError:
+            # _default_spawn remains usable by low-level/manual callers, but
+            # only dispatch_once's kernel-held board lease can mint approval.
+            authority_fd = origin_fd = None
+        else:
+            env["HERMES_KANBAN_AUTHORITY_FD"] = str(authority_fd)
+            env["HERMES_KANBAN_ORIGIN_FD"] = str(origin_fd)
 
     try:
         popen_kwargs = {
@@ -7893,8 +7912,8 @@ def _default_spawn(
             "start_new_session": True,
             "creationflags": subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
         }
-        if authority_fd is not None:
-            popen_kwargs["pass_fds"] = (authority_fd,)
+        if authority_fd is not None and origin_fd is not None:
+            popen_kwargs["pass_fds"] = (authority_fd, origin_fd)
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,
             **popen_kwargs,
@@ -7906,11 +7925,12 @@ def _default_spawn(
             "Install Hermes Agent or activate its venv before running the kanban dispatcher."
         )
     finally:
-        if authority_fd is not None:
-            try:
-                os.close(authority_fd)
-            except OSError:
-                pass
+        for inherited_fd in (authority_fd, origin_fd):
+            if inherited_fd is not None:
+                try:
+                    os.close(inherited_fd)
+                except OSError:
+                    pass
     # NOTE: we intentionally do NOT close log_f here — we want Popen's
     # child process to keep writing after this function returns.  The
     # handle is kept alive by the child's inheritance.  The parent's

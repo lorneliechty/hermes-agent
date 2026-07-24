@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -198,14 +199,17 @@ def test_default_spawn_pins_profile_scoped_kanban_approval_mode(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
+    with kb._dispatch_tick_lock(kb.kanban_db_path()) as held:
+        assert held is True
+        kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
 
     assert captured["env"]["HERMES_KANBAN_WORKER"] == "1"
     assert "HERMES_KANBAN_APPROVAL_MODE" not in captured["env"]
     authority_fd = int(captured["env"]["HERMES_KANBAN_AUTHORITY_FD"])
-    assert captured["pass_fds"] == (authority_fd,)
+    origin_fd = int(captured["env"]["HERMES_KANBAN_ORIGIN_FD"])
+    assert captured["pass_fds"] == (authority_fd, origin_fd)
     assert captured["claim"] == {
-        "version": 1,
+        "version": 2,
         "parent_pid": os.getpid(),
         "task_id": "t_spawn_tools",
         "profile": "elias",
@@ -214,6 +218,8 @@ def test_default_spawn_pins_profile_scoped_kanban_approval_mode(
     }
     with pytest.raises(OSError):
         os.fstat(authority_fd)
+    with pytest.raises(OSError):
+        os.fstat(origin_fd)
     assert "HERMES_YOLO_MODE" not in captured["env"]
 
 
@@ -221,6 +227,7 @@ def test_worker_tool_subprocess_does_not_inherit_approval_authority_markers(monk
     monkeypatch.setenv("HERMES_KANBAN_WORKER", "1")
     monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
     monkeypatch.setenv("HERMES_KANBAN_AUTHORITY_FD", "42")
+    monkeypatch.setenv("HERMES_KANBAN_ORIGIN_FD", "43")
 
     from tools.environments.local import (
         _make_run_env,
@@ -238,51 +245,149 @@ def test_worker_tool_subprocess_does_not_inherit_approval_authority_markers(monk
         assert "HERMES_KANBAN_WORKER" not in child_env
         assert "HERMES_KANBAN_APPROVAL_MODE" not in child_env
         assert "HERMES_KANBAN_AUTHORITY_FD" not in child_env
+        assert "HERMES_KANBAN_ORIGIN_FD" not in child_env
 
 
-def test_inherited_authority_fd_is_consumed_once_and_parent_bound(monkeypatch, tmp_path):
-    import json
-    import os
-
+def test_inherited_authority_fd_is_consumed_once_and_parent_bound(tmp_path):
     from hermes_cli import kanban_approval_authority as authority
+    from hermes_cli import kanban_db as kb
 
     profile_home = tmp_path / "profiles" / "elias"
     profile_home.mkdir(parents=True)
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "task-1")
-    monkeypatch.setenv("HERMES_PROFILE", "elias")
-    monkeypatch.setenv("HERMES_HOME", str(profile_home))
-    read_fd, write_fd = os.pipe()
-    os.write(
-        write_fd,
-        json.dumps(
-            {
-                "version": 1,
-                "parent_pid": os.getppid(),
-                "task_id": "task-1",
-                "profile": "elias",
-                "hermes_home": str(profile_home.resolve()),
-                "mode": "trusted_approve",
-            }
-        ).encode("utf-8"),
+    db_path = tmp_path / "kanban.db"
+    env = dict(os.environ)
+    env.update(
+        {
+            "HERMES_KANBAN_TASK": "task-1",
+            "HERMES_PROFILE": "elias",
+            "HERMES_HOME": str(profile_home),
+            "HERMES_KANBAN_DB": str(db_path),
+        }
     )
-    os.close(write_fd)
-    monkeypatch.setenv("HERMES_KANBAN_AUTHORITY_FD", str(read_fd))
-    restore_token = authority.set_current_authority(
-        task_id="unmatched",
-        profile="unmatched",
-        hermes_home=str(tmp_path),
-        mode="deny",
-    )
+    with kb._dispatch_tick_lock(db_path) as held:
+        assert held is True
+        claim_fd, origin_fd = authority.create_authority_pipe(
+            task_id="task-1",
+            profile="elias",
+            hermes_home=str(profile_home),
+            mode="trusted_approve",
+            kanban_db=str(db_path),
+        )
+        env["HERMES_KANBAN_AUTHORITY_FD"] = str(claim_fd)
+        env["HERMES_KANBAN_ORIGIN_FD"] = str(origin_fd)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json,os; "
+                    "from hermes_cli.kanban_approval_authority import "
+                    "consume_inherited_authority,get_current_authority; "
+                    "first=consume_inherited_authority(); current=get_current_authority(); "
+                    "second=consume_inherited_authority(); "
+                    "print(json.dumps({'first': first, 'second': second, "
+                    "'task': None if current is None else current.task_id, "
+                    "'locators': [k for k in os.environ if k in "
+                    "('HERMES_KANBAN_AUTHORITY_FD','HERMES_KANBAN_ORIGIN_FD')]}))"
+                ),
+            ],
+            env=env,
+            pass_fds=(claim_fd, origin_fd),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        os.close(claim_fd)
+        os.close(origin_fd)
+    stdout, _ = proc.communicate(timeout=10)
 
-    try:
-        assert authority.consume_inherited_authority() is True
-        current = authority.get_current_authority()
-        assert current is not None
-        assert current.task_id == "task-1"
-        assert "HERMES_KANBAN_AUTHORITY_FD" not in os.environ
-        assert authority.consume_inherited_authority() is False
-    finally:
-        authority.reset_current_authority(restore_token)
+    assert json.loads(stdout) == {
+        "first": True,
+        "second": False,
+        "task": "task-1",
+        "locators": [],
+    }
+
+
+def test_non_dispatcher_parent_cannot_fabricate_trusted_approval_grant(tmp_path):
+    """A matching parent PID and self-authored JSON pipe are not authority."""
+    profile_home = tmp_path / "profiles" / "elias"
+    profile_home.mkdir(parents=True)
+    read_fd, write_fd = os.pipe()
+    claim = {
+        "version": 1,
+        "parent_pid": os.getpid(),
+        "task_id": "fabricated-task",
+        "profile": "elias",
+        "hermes_home": str(profile_home.resolve()),
+        "mode": "trusted_approve",
+    }
+    os.write(write_fd, json.dumps(claim).encode("utf-8"))
+    os.close(write_fd)
+    env = dict(os.environ)
+    env.update(
+        {
+            "HERMES_KANBAN_AUTHORITY_FD": str(read_fd),
+            "HERMES_KANBAN_TASK": claim["task_id"],
+            "HERMES_PROFILE": claim["profile"],
+            "HERMES_HOME": claim["hermes_home"],
+        }
+    )
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json; "
+                "from hermes_cli.kanban_approval_authority import "
+                "consume_inherited_authority,get_current_authority; "
+                "consumed=consume_inherited_authority(); "
+                "current=get_current_authority(); "
+                "print(json.dumps({'consumed': consumed, "
+                "'authority': None if current is None else current.mode}))"
+            ),
+        ],
+        env=env,
+        pass_fds=(read_fd,),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    os.close(read_fd)
+
+    assert json.loads(probe.stdout) == {"consumed": False, "authority": None}
+
+
+def test_fresh_fd_is_not_mistaken_for_dispatchers_locked_open_description(tmp_path):
+    """The same lock inode is insufficient; the inherited fd must own the lease."""
+    from hermes_cli import kanban_approval_authority as authority
+    from hermes_cli import kanban_db as kb
+
+    db_path = tmp_path / "kanban.db"
+    lock_path = str(db_path) + ".dispatch.lock"
+    with kb._dispatch_tick_lock(db_path) as held:
+        assert held is True
+        fabricated_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            assert not authority._origin_is_active_dispatcher_lock(
+                fabricated_fd, lock_path
+            )
+        finally:
+            os.close(fabricated_fd)
+
+        claim_fd, inherited_origin_fd = authority.create_authority_pipe(
+            task_id="task-1",
+            profile="elias",
+            hermes_home=str(tmp_path),
+            mode="trusted_approve",
+            kanban_db=str(db_path),
+        )
+        os.close(claim_fd)
+        try:
+            assert authority._origin_is_active_dispatcher_lock(
+                inherited_origin_fd, lock_path
+            )
+        finally:
+            os.close(inherited_origin_fd)
 
 
 def test_authority_pipe_rejects_oversized_claim_before_allocation(tmp_path):
@@ -294,6 +399,7 @@ def test_authority_pipe_rejects_oversized_claim_before_allocation(tmp_path):
             profile="elias",
             hermes_home=str(tmp_path),
             mode="trusted_approve",
+            kanban_db=str(tmp_path / "kanban.db"),
         )
 
 
