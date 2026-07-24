@@ -7705,6 +7705,10 @@ def _default_spawn(
 
     prompt = f"work kanban task {task.id}"
     env = dict(os.environ)
+    # Cron identity is job-local and must never classify a later dispatcher
+    # child as cron.  New schedulers no longer write this process-global, but
+    # strip it defensively for mixed-version/long-lived gateway processes.
+    env.pop("HERMES_CRON_SESSION", None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root

@@ -1253,6 +1253,45 @@ class TestRunJobSessionPersistence:
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["enabled_toolsets"] == ["web", "terminal", "file"]
 
+    def test_run_job_scopes_cron_marker_to_context_and_tool_children(
+        self, tmp_path, monkeypatch
+    ):
+        """Cron identity must never mutate the long-lived scheduler env.
+
+        The agent's approval checks still need to see cron context, and tool
+        subprocesses need the legacy HERMES_CRON_SESSION marker in their child
+        environment.  Both are supplied from the job-local ContextVar.
+        """
+        job = {"id": "cron-context-job", "name": "test", "prompt": "hello"}
+        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        seen = {}
+
+        class FakeAgent:
+            def run_conversation(self, _prompt):
+                from gateway.session_context import get_session_env
+                from tools.environments.local import _make_run_env
+
+                seen["process_env"] = os.getenv("HERMES_CRON_SESSION")
+                seen["context"] = get_session_env("HERMES_CRON_SESSION")
+                seen["child_env"] = _make_run_env({}).get("HERMES_CRON_SESSION")
+                return {"final_response": "ok"}
+
+            def close(self):
+                pass
+
+        extra = (patch("run_agent.AIAgent", return_value=FakeAgent()),)
+        with self._run_job_patches(tmp_path, extra=extra):
+            success, _output, _final, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert seen == {
+            "process_env": None,
+            "context": "1",
+            "child_env": "1",
+        }
+        assert os.getenv("HERMES_CRON_SESSION") is None
+
     def test_run_job_disabled_toolsets_layer_user_config_on_baseline(self, tmp_path):
         """agent.disabled_toolsets must be honoured in cron — issue #25752.
 
