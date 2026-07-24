@@ -1277,16 +1277,10 @@ class GoogleChatAdapter(BasePlatformAdapter):
             # Short-circuit /setup-files before the agent dispatch.
             text = (event.text or "").strip()
             if text.startswith("/setup-files") and event.source is not None:
-                # The sender's email (user_id_alt) is the per-user OAuth
-                # key — the bot stores this user's token at
-                # ${HERMES_HOME}/google_chat_user_tokens/<sanitized>.json
-                # so when User B asks for a file later in B's DM, B's
-                # token gets used (not the first person who set up files).
-                sender_email = (
-                    event.source.user_id_alt
-                    if event.source and event.source.user_id_alt
-                    else None
-                )
+                # MessageEvent.user_id is the canonical per-user OAuth key:
+                # email when Chat supplies one, otherwise the stable users/{id}
+                # resource name. The handler normalizes it before persistence.
+                sender_email = event.source.user_id if event.source else None
                 handled = await self._handle_setup_files_command(
                     chat_id=event.source.chat_id,
                     thread_id=event.source.thread_id,

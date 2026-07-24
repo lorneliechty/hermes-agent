@@ -1896,6 +1896,36 @@ class TestPerUserAttachmentRouting:
         assert adapter._user_credentials is not None
 
     @pytest.mark.asyncio
+    async def test_setup_files_dispatch_uses_attachment_routing_identity(self, adapter):
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+        adapter.handle_message = AsyncMock()
+
+        envelope = _make_chat_envelope(
+            text="/setup-files", sender_email=" Alice@Example.COM "
+        )
+        msg = envelope["chat"]["messagePayload"]["message"]
+        await adapter._dispatch_message(msg, envelope["chat"]["messagePayload"])
+
+        call = adapter._handle_setup_files_command.await_args
+        assert call is not None
+        assert call.kwargs["sender_email"] == " Alice@Example.COM "
+        assert adapter._last_sender_by_chat["spaces/S"] == "alice@example.com"
+        adapter.handle_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_setup_files_dispatch_falls_back_to_sender_resource(self, adapter):
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+
+        envelope = _make_chat_envelope(text="/setup-files", sender_email="")
+        msg = envelope["chat"]["messagePayload"]["message"]
+        await adapter._dispatch_message(msg, envelope["chat"]["messagePayload"])
+
+        call = adapter._handle_setup_files_command.await_args
+        assert call is not None
+        assert call.kwargs["sender_email"] == "users/12345"
+        assert adapter._last_sender_by_chat["spaces/S"] == "users/12345"
+
+    @pytest.mark.asyncio
     async def test_setup_files_writes_to_per_user_path(
         self, adapter, tmp_path, monkeypatch
     ):
