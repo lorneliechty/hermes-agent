@@ -1538,12 +1538,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
         sender_display = sender.get("displayName") or sender.get("email") or sender_name
         sender_email = sender.get("email") or ""
 
-        # Cache the asker's email per chat_id so _send_file can pick the
-        # right per-user OAuth token when the agent later wants to send
-        # an attachment in this conversation. Lower-cased so cache hits
-        # match the sanitized token-file lookup.
-        if sender_email and space_name:
-            self._last_sender_by_chat[space_name] = sender_email.strip().lower()
+        # Cache the asker's canonical OAuth key per chat_id so _send_file can
+        # pick the same token slot that /setup-files used. Native Chat events
+        # often omit sender.email; in that case both source.user_id and OAuth
+        # setup fall back to the stable users/{id} resource name.
+        sender_key = (sender_email or sender_name).strip().lower()
+        if sender_key and space_name:
+            self._last_sender_by_chat[space_name] = sender_key
 
         chat_type = "dm" if space_type in {"DIRECT_MESSAGE", "DM"} else "group"
         text = msg.get("argumentText") or msg.get("text") or ""
@@ -2890,12 +2891,12 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if caption:
             lines.append(caption)
         lines.extend([
-            f"⚠️ No he podido adjuntar **{filename}**.",
-            "Google Chat sólo permite adjuntar archivos cuando el bot tiene "
-            "permiso explícito tuyo (OAuth de usuario). Es un consentimiento "
-            "único que se hace desde este chat.",
-            "**Para activarlo:** envía `/setup-files` y sigue las instrucciones.",
-            f"Mientras tanto el archivo está en el host: `{path}`",
+            f"⚠️ I couldn't attach **{filename}**.",
+            "Google Chat only allows native file attachments after the bot "
+            "has your explicit user OAuth permission. This is a one-time "
+            "consent flow completed from this chat.",
+            "**To enable it:** Send `/setup-files` and follow the instructions.",
+            f"For now, the file remains on the host at: `{path}`",
         ])
         body: Dict[str, Any] = {"text": "\n".join(lines)}
         if thread_id:

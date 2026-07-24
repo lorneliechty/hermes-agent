@@ -1698,6 +1698,22 @@ class TestPerUserAttachmentRouting:
     setup-instructions notice."""
 
     @pytest.mark.asyncio
+    async def test_attachment_fallback_notice_is_english(self, adapter):
+        adapter._create_message = AsyncMock()
+
+        result = await adapter._post_attachment_fallback(
+            "spaces/S", "/tmp/report.pdf", "report.pdf", None, None
+        )
+
+        call = adapter._create_message.await_args
+        assert call is not None
+        body = call.args[1]
+        assert "I couldn't attach" in body["text"]
+        assert "Send `/setup-files`" in body["text"]
+        assert "No he podido" not in body["text"]
+        assert result.success is False
+
+    @pytest.mark.asyncio
     async def test_build_message_event_caches_sender_email(self, adapter):
         """The asker's email is captured per chat_id at inbound time so
         a later outbound attachment can pick the right per-user token."""
@@ -1708,6 +1724,22 @@ class TestPerUserAttachmentRouting:
         await adapter._build_message_event(msg, envelope["chat"]["messagePayload"])
         # Lower-cased to match the on-disk sanitized key.
         assert adapter._last_sender_by_chat["spaces/S"] == "alice@example.com"
+
+    @pytest.mark.asyncio
+    async def test_build_message_event_caches_sender_resource_when_email_missing(
+        self, adapter
+    ):
+        """Native Chat events may omit sender.email. The resource name used
+        by /setup-files must then also route the next outbound attachment."""
+        envelope = _make_chat_envelope(text="hi", sender_email="")
+        msg = envelope["chat"]["messagePayload"]["message"]
+
+        event = await adapter._build_message_event(
+            msg, envelope["chat"]["messagePayload"]
+        )
+
+        assert event.source.user_id == "users/12345"
+        assert adapter._last_sender_by_chat["spaces/S"] == "users/12345"
 
     @pytest.mark.asyncio
     async def test_send_file_uses_per_user_token_when_sender_known(
