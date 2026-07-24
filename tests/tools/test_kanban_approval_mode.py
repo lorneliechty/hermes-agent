@@ -1,0 +1,93 @@
+"""Profile-scoped unattended approval policy for headless Kanban workers."""
+
+from unittest.mock import patch
+
+import pytest
+
+import tools.approval as approval
+
+
+@pytest.fixture(autouse=True)
+def _worker_context(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_WORKER", "1")
+    monkeypatch.delenv("HERMES_KANBAN_APPROVAL_MODE", raising=False)
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
+    monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+    monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr(approval, "is_current_session_yolo_enabled", lambda: False)
+    monkeypatch.setattr(approval, "is_approved", lambda *_args: False)
+    monkeypatch.setattr(approval, "_get_approval_config", lambda: {})
+
+
+def _combined(command: str) -> dict:
+    with patch(
+        "tools.tirith_security.check_command_security",
+        return_value={"action": "allow", "findings": [], "summary": ""},
+    ):
+        return approval.check_all_command_guards(command, "local")
+
+
+@pytest.mark.parametrize("config", [{}, {"kanban_mode": "deny"}])
+def test_default_and_explicit_deny_block_all_recoverable_approval_paths(
+    monkeypatch, config
+):
+    monkeypatch.setattr(approval, "_get_approval_config", lambda: config)
+
+    shell = _combined("echo preparing && rm -rf /tmp/hermes-build")
+    plugin = approval.request_tool_approval(
+        "write_file", "plugin requires confirmation", rule_key="test"
+    )
+    code = approval.check_execute_code_guard("print('hello')", "local")
+
+    assert shell["approved"] is False
+    assert plugin["approved"] is False
+    assert code["approved"] is False
+    assert "kanban" in shell["message"].lower()
+    assert "kanban" in plugin["message"].lower()
+    assert "kanban" in code["message"].lower()
+
+
+def test_trusted_approve_preapproves_recoverable_compound_and_tool_paths(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+
+    assert _combined("echo preparing && rm -rf /tmp/hermes-build")["approved"] is True
+    assert approval.request_tool_approval(
+        "write_file", "plugin requires confirmation", rule_key="test"
+    )["approved"] is True
+    assert approval.check_execute_code_guard("print('hello')", "local")["approved"] is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo preparing && rm -rf /",
+        "echo preparing; shutdown -h now",
+    ],
+)
+def test_trusted_approve_never_bypasses_hardline_compound_commands(
+    monkeypatch, command
+):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+
+    result = _combined(command)
+
+    assert result["approved"] is False
+    assert result.get("hardline") is True
+
+
+def test_invalid_or_broad_approve_spelling_fails_closed(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "approve")
+
+    assert _combined("rm -rf /tmp/hermes-build")["approved"] is False
+
+
+def test_trusted_approve_never_bypasses_profile_deny_rules(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+    monkeypatch.setattr(approval, "_match_user_deny_rule", lambda _cmd: "git push*")
+
+    result = _combined("git push --force origin main && echo done")
+
+    assert result["approved"] is False
+    assert result.get("user_deny") is True

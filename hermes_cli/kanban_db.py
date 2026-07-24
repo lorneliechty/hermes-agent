@@ -7677,6 +7677,30 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 
 
+def _resolve_worker_approval_mode(hermes_home: Optional[str]) -> str:
+    """Resolve the assignee profile's strict unattended approval policy."""
+    if not hermes_home:
+        return "deny"
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from hermes_cli.config import load_config
+
+        token = set_hermes_home_override(hermes_home)
+        try:
+            cfg = load_config() or {}
+            raw = str((cfg.get("approvals") or {}).get("kanban_mode", "deny"))
+        finally:
+            reset_hermes_home_override(token)
+        return "trusted_approve" if raw.strip().lower() == "trusted_approve" else "deny"
+    except Exception as exc:
+        _log.debug(
+            "kanban worker: could not resolve approval policy for HERMES_HOME=%r (%s)",
+            hermes_home,
+            exc,
+        )
+        return "deny"
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -7709,6 +7733,9 @@ def _default_spawn(
     # child as cron.  New schedulers no longer write this process-global, but
     # strip it defensively for mixed-version/long-lived gateway processes.
     env.pop("HERMES_CRON_SESSION", None)
+    # A dispatcher worker always uses the explicit profile-scoped unattended
+    # policy below. Never inherit a process/global yolo marker from the gateway.
+    env.pop("HERMES_YOLO_MODE", None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -7731,6 +7758,10 @@ def _default_spawn(
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
+    env["HERMES_KANBAN_WORKER"] = "1"
+    env["HERMES_KANBAN_APPROVAL_MODE"] = _resolve_worker_approval_mode(
+        env.get("HERMES_HOME")
+    )
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Pin TERMINAL_CWD to the task's workspace so the worker's file tools and
     # context-file loader anchor on the workspace, not whatever cwd the

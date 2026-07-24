@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 
 def _make_task(kb, *, assignee: str):
     return kb.Task(
@@ -152,6 +154,50 @@ def test_default_spawn_never_inherits_cron_session_marker(monkeypatch, tmp_path)
     kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
 
     assert "HERMES_CRON_SESSION" not in captured["env"]
+
+
+@pytest.mark.parametrize(
+    ("approval_yaml", "expected"),
+    [
+        ("", "deny"),
+        ("approvals:\n  kanban_mode: deny\n", "deny"),
+        ("approvals:\n  kanban_mode: trusted_approve\n", "trusted_approve"),
+    ],
+)
+def test_default_spawn_pins_profile_scoped_kanban_approval_mode(
+    monkeypatch, tmp_path, approval_yaml, expected
+):
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    profile.joinpath("config.yaml").write_text(approval_yaml or "{}\n", encoding="utf-8")
+    root.joinpath("config.yaml").write_text(
+        "approvals:\n  kanban_mode: trusted_approve\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_YOLO_MODE", "1")
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    captured = {}
+
+    class FakeProc:
+        pid = 4245
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
+
+    assert captured["env"]["HERMES_KANBAN_WORKER"] == "1"
+    assert captured["env"]["HERMES_KANBAN_APPROVAL_MODE"] == expected
+    assert "HERMES_YOLO_MODE" not in captured["env"]
 
 
 def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_path):

@@ -1884,6 +1884,47 @@ def _get_cron_approval_mode() -> str:
         return "deny"
 
 
+def _is_kanban_worker() -> bool:
+    """True only for dispatcher-spawned, explicitly marked worker processes."""
+    return env_var_enabled("HERMES_KANBAN_WORKER")
+
+
+def _get_kanban_approval_mode() -> str:
+    """Return the pinned/profile Kanban policy, failing closed on any typo."""
+    raw = os.getenv("HERMES_KANBAN_APPROVAL_MODE", "").strip().lower()
+    if not raw:
+        raw = str(_get_approval_config().get("kanban_mode", "deny")).strip().lower()
+    if raw == "trusted_approve":
+        return raw
+    if raw != "deny":
+        logger.warning(
+            "Unknown approvals.kanban_mode %r — defaulting to 'deny'. "
+            "Valid values: deny, trusted_approve",
+            raw,
+        )
+    return "deny"
+
+
+def _kanban_unattended_decision(description: str, *, action: str) -> Optional[dict]:
+    """Resolve a recoverable approval for a marked headless Kanban worker."""
+    if not _is_kanban_worker():
+        return None
+    if _get_kanban_approval_mode() == "trusted_approve":
+        return {"approved": True, "message": None, "kanban_preapproved": True}
+    return {
+        "approved": False,
+        "message": (
+            f"BLOCKED: Kanban worker {action} requires recoverable approval "
+            f"({description}), but approvals.kanban_mode is 'deny'. Use a safer "
+            "approach, or opt only a dedicated trusted profile into "
+            "approvals.kanban_mode: trusted_approve."
+        ),
+        "description": description,
+        "outcome": "blocked",
+        "user_consent": False,
+    }
+
+
 def _strip_shell_comments(command: str) -> str:
     """Strip shell-style comments from a command before LLM assessment.
 
@@ -2059,10 +2100,18 @@ def _run_approval_gate(
         ``{"approved": bool, "message": str|None, ...}`` — shape shared with
         ``check_dangerous_command`` so all callers handle it uniformly.
     """
+    kanban_decision = _kanban_unattended_decision(
+        description, action="tool or command"
+    )
+    if kanban_decision is not None:
+        return kanban_decision
+
     # --yolo bypasses all approval prompts (session- or process-scoped).
     # Hardline blocks are handled by the caller BEFORE this gate, so yolo
     # here only skips the recoverable approval layer.
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
+    if (not _is_kanban_worker()) and (
+        _YOLO_MODE_FROZEN or is_current_session_yolo_enabled()
+    ):
         return {"approved": True, "message": None}
 
     session_key = get_current_session_key()
@@ -2282,10 +2331,12 @@ def check_dangerous_command(command: str, env_type: str,
 
     # --yolo: bypass all approval prompts. Gateway /yolo is session-scoped;
     # CLI --yolo remains process-scoped via the env var for local use.
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
+    if (not _is_kanban_worker()) and (
+        _YOLO_MODE_FROZEN or is_current_session_yolo_enabled()
+    ):
         return {"approved": True, "message": None}
 
-    if _command_matches_permanent_allowlist(command):
+    if (not _is_kanban_worker()) and _command_matches_permanent_allowlist(command):
         return {"approved": True, "message": None}
 
     is_dangerous, pattern_key, description = detect_dangerous_command(command)
@@ -2597,10 +2648,14 @@ def check_all_command_guards(command: str, env_type: str,
     # --yolo or approvals.mode=off: bypass all approval prompts.
     # Gateway /yolo is session-scoped; CLI --yolo remains process-scoped.
     approval_mode = _get_approval_mode()
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
+    if (not _is_kanban_worker()) and (
+        _YOLO_MODE_FROZEN
+        or is_current_session_yolo_enabled()
+        or approval_mode == "off"
+    ):
         return {"approved": True, "message": None}
 
-    if _command_matches_permanent_allowlist(command):
+    if (not _is_kanban_worker()) and _command_matches_permanent_allowlist(command):
         return {"approved": True, "message": None}
 
     is_cli = _is_interactive_cli()
@@ -2609,7 +2664,7 @@ def check_all_command_guards(command: str, env_type: str,
 
     # Preserve the existing non-interactive behavior: outside CLI/gateway/ask
     # flows, we do not block on approvals and we skip external guard work.
-    if not is_cli and not is_gateway and not is_ask:
+    if not is_cli and not is_gateway and not is_ask and not _is_kanban_worker():
         # Cron sessions: respect cron_mode config
         if _is_cron_session():
             if _get_cron_approval_mode() == "deny":
@@ -2748,6 +2803,10 @@ def check_all_command_guards(command: str, env_type: str,
     # Nothing to warn about
     if not warnings:
         return {"approved": True, "message": None}
+
+    if _is_kanban_worker():
+        combined = "; ".join(desc for _, desc, _ in warnings)
+        return _kanban_unattended_decision(combined, action="command")
 
     # --- Phase 2.5: Smart approval (auxiliary LLM risk assessment) ---
     # When approvals.mode=smart, ask the aux LLM before prompting the user.
@@ -2996,6 +3055,12 @@ def check_execute_code_guard(code: str, env_type: str,
         return {"approved": True, "message": None}
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return {"approved": True, "message": None}
+
+    kanban_decision = _kanban_unattended_decision(
+        description, action="execute_code call"
+    )
+    if kanban_decision is not None:
+        return kanban_decision
 
     # --yolo or approvals.mode=off: bypass (session- or process-scoped).
     approval_mode = _get_approval_mode()
