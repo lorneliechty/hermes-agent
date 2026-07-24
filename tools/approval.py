@@ -1885,24 +1885,49 @@ def _get_cron_approval_mode() -> str:
         return "deny"
 
 
+def _set_current_kanban_approval_authority(
+    *, task_id: str, profile: str, hermes_home: str, mode: str
+) -> contextvars.Token:
+    """Internal/test bridge to the process-local dispatcher authority."""
+    from hermes_cli.kanban_approval_authority import set_current_authority
+
+    return set_current_authority(
+        task_id=task_id,
+        profile=profile,
+        hermes_home=hermes_home,
+        mode=mode,
+    )
+
+
+def _reset_current_kanban_approval_authority(token: contextvars.Token) -> None:
+    from hermes_cli.kanban_approval_authority import reset_current_authority
+
+    reset_current_authority(token)
+
+
+def _current_kanban_approval_authority():
+    from hermes_cli.kanban_approval_authority import get_current_authority
+
+    return get_current_authority()
+
+
 def _is_kanban_worker() -> bool:
-    """True only for dispatcher-spawned, explicitly marked worker processes."""
-    return env_var_enabled("HERMES_KANBAN_WORKER")
+    """True for a worker hint or a validated process-local claim.
+
+    The environment marker is only a routing hint: it can force the stricter
+    unattended deny path, but never grant approval. Authority still comes
+    exclusively from ``_current_kanban_approval_authority``.
+    """
+    return env_var_enabled("HERMES_KANBAN_WORKER") or (
+        _current_kanban_approval_authority() is not None
+    )
 
 
 def _get_kanban_approval_mode() -> str:
-    """Return the pinned/profile Kanban policy, failing closed on any typo."""
-    raw = os.getenv("HERMES_KANBAN_APPROVAL_MODE", "").strip().lower()
-    if not raw:
-        raw = str(_get_approval_config().get("kanban_mode", "deny")).strip().lower()
-    if raw == "trusted_approve":
-        return raw
-    if raw != "deny":
-        logger.warning(
-            "Unknown approvals.kanban_mode %r — defaulting to 'deny'. "
-            "Valid values: deny, trusted_approve",
-            raw,
-        )
+    """Return the dispatcher-pinned policy; missing/unknown claims deny."""
+    authority = _current_kanban_approval_authority()
+    if authority is not None and authority.mode == "trusted_approve":
+        return "trusted_approve"
     return "deny"
 
 

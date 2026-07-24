@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 
 import pytest
@@ -187,6 +189,9 @@ def test_default_spawn_pins_profile_scoped_kanban_approval_mode(
 
     def fake_popen(cmd, *args, **kwargs):
         captured["env"] = dict(kwargs.get("env") or {})
+        captured["pass_fds"] = kwargs.get("pass_fds")
+        authority_fd = captured["pass_fds"][0]
+        captured["claim"] = json.loads(os.read(authority_fd, 4096))
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -196,8 +201,100 @@ def test_default_spawn_pins_profile_scoped_kanban_approval_mode(
     kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
 
     assert captured["env"]["HERMES_KANBAN_WORKER"] == "1"
-    assert captured["env"]["HERMES_KANBAN_APPROVAL_MODE"] == expected
+    assert "HERMES_KANBAN_APPROVAL_MODE" not in captured["env"]
+    authority_fd = int(captured["env"]["HERMES_KANBAN_AUTHORITY_FD"])
+    assert captured["pass_fds"] == (authority_fd,)
+    assert captured["claim"] == {
+        "version": 1,
+        "parent_pid": os.getpid(),
+        "task_id": "t_spawn_tools",
+        "profile": "elias",
+        "hermes_home": str(profile.resolve()),
+        "mode": expected,
+    }
+    with pytest.raises(OSError):
+        os.fstat(authority_fd)
     assert "HERMES_YOLO_MODE" not in captured["env"]
+
+
+def test_worker_tool_subprocess_does_not_inherit_approval_authority_markers(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_WORKER", "1")
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+    monkeypatch.setenv("HERMES_KANBAN_AUTHORITY_FD", "42")
+
+    from tools.environments.local import (
+        _make_run_env,
+        _sanitize_subprocess_env,
+        hermes_subprocess_env,
+    )
+
+    children = [
+        _make_run_env({}),
+        _sanitize_subprocess_env(dict(os.environ)),
+        hermes_subprocess_env(inherit_credentials=True),
+    ]
+
+    for child_env in children:
+        assert "HERMES_KANBAN_WORKER" not in child_env
+        assert "HERMES_KANBAN_APPROVAL_MODE" not in child_env
+        assert "HERMES_KANBAN_AUTHORITY_FD" not in child_env
+
+
+def test_inherited_authority_fd_is_consumed_once_and_parent_bound(monkeypatch, tmp_path):
+    import json
+    import os
+
+    from hermes_cli import kanban_approval_authority as authority
+
+    profile_home = tmp_path / "profiles" / "elias"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "task-1")
+    monkeypatch.setenv("HERMES_PROFILE", "elias")
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    read_fd, write_fd = os.pipe()
+    os.write(
+        write_fd,
+        json.dumps(
+            {
+                "version": 1,
+                "parent_pid": os.getppid(),
+                "task_id": "task-1",
+                "profile": "elias",
+                "hermes_home": str(profile_home.resolve()),
+                "mode": "trusted_approve",
+            }
+        ).encode("utf-8"),
+    )
+    os.close(write_fd)
+    monkeypatch.setenv("HERMES_KANBAN_AUTHORITY_FD", str(read_fd))
+    restore_token = authority.set_current_authority(
+        task_id="unmatched",
+        profile="unmatched",
+        hermes_home=str(tmp_path),
+        mode="deny",
+    )
+
+    try:
+        assert authority.consume_inherited_authority() is True
+        current = authority.get_current_authority()
+        assert current is not None
+        assert current.task_id == "task-1"
+        assert "HERMES_KANBAN_AUTHORITY_FD" not in os.environ
+        assert authority.consume_inherited_authority() is False
+    finally:
+        authority.reset_current_authority(restore_token)
+
+
+def test_authority_pipe_rejects_oversized_claim_before_allocation(tmp_path):
+    from hermes_cli import kanban_approval_authority as authority
+
+    with pytest.raises(ValueError, match="too large"):
+        authority.create_authority_pipe(
+            task_id="x" * 5000,
+            profile="elias",
+            hermes_home=str(tmp_path),
+            mode="trusted_approve",
+        )
 
 
 def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_path):

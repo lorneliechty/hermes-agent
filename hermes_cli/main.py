@@ -527,6 +527,17 @@ def _apply_profile_override() -> None:
 
 _apply_profile_override()
 
+# A Kanban dispatcher may grant this exact CLI process a one-shot unattended
+# approval capability over an inherited descriptor. Consume it before loading
+# user env/config and before any agent code can spawn descendants. Malformed or
+# absent claims simply leave the process unprivileged (fail closed).
+try:
+    from hermes_cli.kanban_approval_authority import consume_inherited_authority
+
+    consume_inherited_authority()
+except Exception:
+    os.environ.pop("HERMES_KANBAN_AUTHORITY_FD", None)
+
 # Load .env from ~/.hermes/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
 from hermes_cli.config import get_hermes_home

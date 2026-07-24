@@ -338,7 +338,7 @@ approvals:
     - "git push --force*"
 ```
 
-Then assign tasks to `cih-autocoder`. The dispatcher reads that profile's config and marks only its spawned child with the resolved policy. It does not enable `--yolo`, mutate the gateway environment, or affect interactive CLI/gateway sessions and other profiles.
+Then assign tasks to `cih-autocoder`. The dispatcher reads that profile's config and transfers the exact task/profile/home claim and resolved policy to only its immediate child over a one-shot inherited capability. The child consumes it during startup, and nested subprocesses strip the capability locator and legacy worker/policy markers. Plain environment markers cannot grant this authority. The dispatcher does not enable `--yolo`, mutate the gateway environment, or affect interactive CLI/gateway sessions and other profiles.
 
 `trusted_approve` preauthorizes only recoverable approvals. Built-in hardline/irreversible blocks (including when hidden inside compound commands), the sudo-stdin guard, plugin `block` decisions, and that profile's `approvals.deny` patterns remain enforced. The only accepted values are `deny` and `trusted_approve`; missing or invalid values fail closed to `deny`.
 

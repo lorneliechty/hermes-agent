@@ -7736,6 +7736,10 @@ def _default_spawn(
     # A dispatcher worker always uses the explicit profile-scoped unattended
     # policy below. Never inherit a process/global yolo marker from the gateway.
     env.pop("HERMES_YOLO_MODE", None)
+    # These are never trusted from the dispatcher's own environment. A fresh
+    # one-shot descriptor is created below for this exact child instead.
+    env.pop("HERMES_KANBAN_APPROVAL_MODE", None)
+    env.pop("HERMES_KANBAN_AUTHORITY_FD", None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -7759,9 +7763,7 @@ def _default_spawn(
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKER"] = "1"
-    env["HERMES_KANBAN_APPROVAL_MODE"] = _resolve_worker_approval_mode(
-        env.get("HERMES_HOME")
-    )
+    approval_mode = _resolve_worker_approval_mode(env.get("HERMES_HOME"))
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Pin TERMINAL_CWD to the task's workspace so the worker's file tools and
     # context-file loader anchor on the workspace, not whatever cwd the
@@ -7869,16 +7871,33 @@ def _default_spawn(
 
     # Use 'a' so a re-run on unblock appends rather than overwrites.
     log_f = open(log_path, "ab")
+    authority_fd: Optional[int] = None
+    if not _IS_WINDOWS and env.get("HERMES_HOME"):
+        from hermes_cli.kanban_approval_authority import create_authority_pipe
+
+        authority_fd = create_authority_pipe(
+            task_id=task.id,
+            profile=profile_arg,
+            hermes_home=env["HERMES_HOME"],
+            mode=approval_mode,
+        )
+        env["HERMES_KANBAN_AUTHORITY_FD"] = str(authority_fd)
+
     try:
+        popen_kwargs = {
+            "cwd": workspace if os.path.isdir(workspace) else None,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_f,
+            "stderr": subprocess.STDOUT,
+            "env": env,
+            "start_new_session": True,
+            "creationflags": subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        }
+        if authority_fd is not None:
+            popen_kwargs["pass_fds"] = (authority_fd,)
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,
-            cwd=workspace if os.path.isdir(workspace) else None,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+            **popen_kwargs,
         )
     except FileNotFoundError:
         log_f.close()
@@ -7886,6 +7905,12 @@ def _default_spawn(
             "`hermes` executable not found on PATH. "
             "Install Hermes Agent or activate its venv before running the kanban dispatcher."
         )
+    finally:
+        if authority_fd is not None:
+            try:
+                os.close(authority_fd)
+            except OSError:
+                pass
     # NOTE: we intentionally do NOT close log_f here — we want Popen's
     # child process to keep writing after this function returns.  The
     # handle is kept alive by the child's inheritance.  The parent's

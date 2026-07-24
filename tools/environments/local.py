@@ -246,6 +246,15 @@ _HERMES_PROVIDER_ENV_BLOCKLIST = _build_provider_env_blocklist()
 # these markers is safe and only prevents the cross-project clobber (#23473).
 _ACTIVE_VENV_MARKER_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX")
 
+# Unattended approval is a process-local ContextVar established from a
+# dispatcher-owned one-shot descriptor.  These legacy/bootstrap locators are
+# never authority and must not make a nested Hermes process look privileged.
+_KANBAN_APPROVAL_AUTHORITY_MARKERS = (
+    "HERMES_KANBAN_WORKER",
+    "HERMES_KANBAN_APPROVAL_MODE",
+    "HERMES_KANBAN_AUTHORITY_FD",
+)
+
 
 def _is_hermes_internal_secret(key: str) -> bool:
     """Return True for Hermes-internal secrets injected under *dynamic* names.
@@ -390,6 +399,8 @@ def _sanitize_subprocess_env(base_env: dict | None, extra_env: dict | None = Non
 
     for _marker in _ACTIVE_VENV_MARKER_VARS:
         sanitized.pop(_marker, None)
+    for _marker in _KANBAN_APPROVAL_AUTHORITY_MARKERS:
+        sanitized.pop(_marker, None)
 
     _apply_windows_msys_bash_env_defaults(sanitized)
 
@@ -486,6 +497,8 @@ def hermes_subprocess_env(*, inherit_credentials: bool = False) -> dict[str, str
             env.pop(key, None)
         elif _is_hermes_internal_secret(key):
             env.pop(key, None)
+    for key in _KANBAN_APPROVAL_AUTHORITY_MARKERS:
+        env.pop(key, None)
 
     if not inherit_credentials:
         # Tier 2 — strip provider/tool credentials unless explicitly inherited.
@@ -837,6 +850,8 @@ def _make_run_env(env: dict) -> dict:
     _inject_session_context_env(run_env)
 
     for _marker in _ACTIVE_VENV_MARKER_VARS:
+        run_env.pop(_marker, None)
+    for _marker in _KANBAN_APPROVAL_AUTHORITY_MARKERS:
         run_env.pop(_marker, None)
 
     _apply_windows_msys_bash_env_defaults(run_env)

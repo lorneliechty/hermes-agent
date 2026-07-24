@@ -1,5 +1,6 @@
 """Profile-scoped unattended approval policy for headless Kanban workers."""
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,9 @@ def test_default_config_fails_closed_for_unattended_kanban():
 @pytest.fixture(autouse=True)
 def _worker_context(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_WORKER", "1")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "test-task")
+    monkeypatch.setenv("HERMES_PROFILE", "test-profile")
+    monkeypatch.setenv("HERMES_HOME", "/tmp/test-profile")
     monkeypatch.delenv("HERMES_KANBAN_APPROVAL_MODE", raising=False)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
@@ -25,6 +29,30 @@ def _worker_context(monkeypatch):
     monkeypatch.setattr(approval, "is_current_session_yolo_enabled", lambda: False)
     monkeypatch.setattr(approval, "is_approved", lambda *_args: False)
     monkeypatch.setattr(approval, "_get_approval_config", lambda: {})
+    token = approval._set_current_kanban_approval_authority(
+        task_id="test-task",
+        profile="test-profile",
+        hermes_home="/tmp/test-profile",
+        mode="deny",
+    )
+    try:
+        yield
+    finally:
+        approval._reset_current_kanban_approval_authority(token)
+
+
+@contextmanager
+def _trusted_authority():
+    token = approval._set_current_kanban_approval_authority(
+        task_id="test-task",
+        profile="test-profile",
+        hermes_home="/tmp/test-profile",
+        mode="trusted_approve",
+    )
+    try:
+        yield
+    finally:
+        approval._reset_current_kanban_approval_authority(token)
 
 
 def _combined(command: str) -> dict:
@@ -56,13 +84,54 @@ def test_default_and_explicit_deny_block_all_recoverable_approval_paths(
 
 
 def test_trusted_approve_preapproves_recoverable_compound_and_tool_paths(monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+    with _trusted_authority():
+        assert _combined("echo preparing && rm -rf /tmp/hermes-build")["approved"] is True
+        assert approval.request_tool_approval(
+            "write_file", "plugin requires confirmation", rule_key="test"
+        )["approved"] is True
+        assert approval.check_execute_code_guard("print('hello')", "local")["approved"] is True
 
-    assert _combined("echo preparing && rm -rf /tmp/hermes-build")["approved"] is True
-    assert approval.request_tool_approval(
-        "write_file", "plugin requires confirmation", rule_key="test"
-    )["approved"] is True
-    assert approval.check_execute_code_guard("print('hello')", "local")["approved"] is True
+
+def test_plain_environment_markers_cannot_forge_trusted_authority(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "forged-task")
+    monkeypatch.setenv("HERMES_PROFILE", "forged-profile")
+    monkeypatch.setenv("HERMES_HOME", "/tmp/forged-profile")
+    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+
+    result = _combined("rm -rf /tmp/hermes-build")
+
+    assert result["approved"] is False
+    assert result.get("kanban_preapproved") is not True
+
+
+def test_authority_is_bound_to_exact_task_profile_and_home(monkeypatch, tmp_path):
+    profile_home = tmp_path / "profiles" / "elias"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "task-1")
+    monkeypatch.setenv("HERMES_PROFILE", "elias")
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    token = approval._set_current_kanban_approval_authority(
+        task_id="task-1",
+        profile="elias",
+        hermes_home=str(profile_home),
+        mode="trusted_approve",
+    )
+    try:
+        assert _combined("rm -rf /tmp/hermes-build")["approved"] is True
+
+        monkeypatch.setenv("HERMES_PROFILE", "default")
+        assert _combined("rm -rf /tmp/hermes-build")["approved"] is False
+
+        monkeypatch.setenv("HERMES_PROFILE", "elias")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "task-2")
+        assert _combined("rm -rf /tmp/hermes-build")["approved"] is False
+
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "task-1")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "other"))
+        assert _combined("rm -rf /tmp/hermes-build")["approved"] is False
+    finally:
+        approval._reset_current_kanban_approval_authority(token)
 
 
 @pytest.mark.parametrize(
@@ -75,9 +144,8 @@ def test_trusted_approve_preapproves_recoverable_compound_and_tool_paths(monkeyp
 def test_trusted_approve_never_bypasses_hardline_compound_commands(
     monkeypatch, command
 ):
-    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
-
-    result = _combined(command)
+    with _trusted_authority():
+        result = _combined(command)
 
     assert result["approved"] is False
     assert result.get("hardline") is True
@@ -90,10 +158,10 @@ def test_invalid_or_broad_approve_spelling_fails_closed(monkeypatch):
 
 
 def test_trusted_approve_never_bypasses_profile_deny_rules(monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
     monkeypatch.setattr(approval, "_match_user_deny_rule", lambda _cmd: "git push*")
 
-    result = _combined("git push --force origin main && echo done")
+    with _trusted_authority():
+        result = _combined("git push --force origin main && echo done")
 
     assert result["approved"] is False
     assert result.get("user_deny") is True
@@ -110,25 +178,24 @@ def test_trusted_approve_never_bypasses_profile_deny_rules(monkeypatch):
 def test_trusted_approve_execute_code_never_bypasses_hardline_floor(
     monkeypatch, code
 ):
-    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
-
-    result = approval.check_execute_code_guard(code, "local")
+    with _trusted_authority():
+        result = approval.check_execute_code_guard(code, "local")
 
     assert result["approved"] is False
     assert result.get("hardline") is True
 
 
 def test_trusted_approve_execute_code_never_bypasses_profile_deny_rules(monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_APPROVAL_MODE", "trusted_approve")
     monkeypatch.setattr(
         approval,
         "_match_user_deny_rule",
         lambda script: "secret-sync*" if "secret_sync" in script else None,
     )
 
-    result = approval.check_execute_code_guard(
-        "from ops import secret_sync; secret_sync()", "local"
-    )
+    with _trusted_authority():
+        result = approval.check_execute_code_guard(
+            "from ops import secret_sync; secret_sync()", "local"
+        )
 
     assert result["approved"] is False
     assert result.get("user_deny") is True

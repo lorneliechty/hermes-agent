@@ -67,7 +67,7 @@ approvals:
     - "git push --force*"
 ```
 
-The dispatcher resolves the assignee profile before spawning the worker. It pins the policy into the child only and strips inherited `HERMES_YOLO_MODE` and cron-session markers. `trusted_approve` covers only approvals that a human could normally approve and recover from; hardline/irreversible commands, the sudo-stdin guard, plugin `block` decisions, and profile `approvals.deny` rules still block. Unknown values—including plain `approve`—fail closed as `deny`.
+The dispatcher resolves the assignee profile before spawning the worker. It transfers the exact task, profile, profile home, and policy to that one child over a one-shot inherited capability; plain environment markers do not grant approval authority. The child consumes the capability during startup, and nested subprocess environments strip its locator plus legacy worker/policy markers. The dispatcher also strips inherited `HERMES_YOLO_MODE` and cron-session markers. `trusted_approve` covers only approvals that a human could normally approve and recover from; hardline/irreversible commands, the sudo-stdin guard, plugin `block` decisions, and profile `approvals.deny` rules still block. Unknown values—including plain `approve`—fail closed as `deny`.
 
 :::warning
 Setting `approvals.mode: off` disables all safety prompts. Use only in trusted environments (CI/CD, containers, etc.).
